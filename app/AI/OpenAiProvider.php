@@ -75,7 +75,7 @@ final class OpenAiProvider implements AiProviderInterface
             return AiResponse::failure('OpenAI is not configured (OPENAI_API_KEY is empty).');
         }
 
-        $model   = (string) ($this->config['model'] ?? 'gpt-4o-mini');
+        $model   = (string) ($this->config['model'] ?? 'gpt-6-luna');
         $baseUrl = rtrim((string) ($this->config['base_url'] ?? 'https://api.openai.com/v1'), '/');
 
         $payload = [
@@ -85,7 +85,8 @@ final class OpenAiProvider implements AiProviderInterface
                 ['role' => 'user',   'content' => $request->userPrompt],
             ],
             'temperature' => $request->temperature,
-            'max_tokens'  => $request->maxTokens,
+            'max_completion_tokens' => $request->maxTokens,
+            'reasoning_effort' => 'none',
         ];
 
         if ($jsonMode) {
