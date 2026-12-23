@@ -103,6 +103,47 @@ final class UnsubscribeTest extends TestCase
         );
     }
 
+    /**
+     * Gmail and Yahoo send the one-click unsubscribe from their own servers:
+     * no session, no CSRF token, just the RFC 8058 body. It has to work.
+     */
+    public function testOneClickUnsubscribeWorksWithoutACsrfToken(): void
+    {
+        $org = $this->createOrganisation(['country' => 'US']);
+        $this->bindTenant($org['organisation_id']);
+
+        $contactId = $this->createContact(['email' => 'oneclick@example.com', 'country' => 'US'], [
+            'status' => 'granted', 'consent_type' => 'express',
+        ]);
+
+        /** @var ContactRepository $contacts */
+        $contacts = $this->container->make(ContactRepository::class);
+        /** @var UnsubscribeService $unsubscribe */
+        $unsubscribe = $this->container->make(UnsubscribeService::class);
+
+        $token = $unsubscribe->tokenFor($org['organisation_id'], (string) $contacts->findOrFail($contactId)['uuid']);
+
+        $this->signOut();
+        $this->tenant->clear();
+
+        $response = $this->postWithoutToken('/unsubscribe/' . $token, ['List-Unsubscribe' => 'One-Click']);
+
+        $this->assertStatus(200, $response);
+
+        $this->bindTenant($org['organisation_id']);
+
+        /** @var SuppressionService $suppressions */
+        $suppressions = $this->container->make(SuppressionService::class);
+        $this->assertTrue($suppressions->isSuppressed('oneclick@example.com'));
+    }
+
+    public function testTheOneClickExemptionDoesNotCoverThePreferenceCentre(): void
+    {
+        $response = $this->postWithoutToken('/preferences/anything', ['topics' => []]);
+
+        $this->assertStatus(419, $response);
+    }
+
     public function testUnsubscribeEvidenceIsRecorded(): void
     {
         $org = $this->createOrganisation();

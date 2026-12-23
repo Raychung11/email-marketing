@@ -64,15 +64,18 @@ final class UnsubscribeController extends Controller
             return $this->renderPublic('public.unsubscribe_invalid', [], 404);
         }
 
+        // RFC 8058 sends List-Unsubscribe=One-Click in the body.
+        $oneClick = $request->bool('one_click') || $request->string('List-Unsubscribe') === 'One-Click';
+
         $this->unsubscribe->unsubscribeAll(
             $resolved,
             $request->ip(),
             $request->userAgent(),
-            $request->bool('one_click') ? 'one_click' : 'link'
+            $oneClick ? 'one_click' : 'link'
         );
 
         // RFC 8058 one-click clients expect a bare 200, not a page.
-        if ($request->bool('one_click') || $request->string('List-Unsubscribe') === 'One-Click') {
+        if ($oneClick) {
             return Response::text('Unsubscribed', 200);
         }
 

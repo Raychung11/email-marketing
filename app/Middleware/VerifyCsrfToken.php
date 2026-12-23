@@ -28,6 +28,13 @@ final class VerifyCsrfToken implements Middleware
         // tight rate limit, and the fact that the worst a forged post can do is
         // add a contact who has not consented to anything.
         '/f/',
+        // RFC 8058 one-click unsubscribe. Gmail and Yahoo POST to the
+        // List-Unsubscribe URL from their own servers, with no session and so no
+        // token. The HMAC-signed token in the path is the authorisation, and the
+        // worst a forged post can do is unsubscribe the person the link belongs
+        // to. Only the unsubscribe itself is exempt: the preference centre is a
+        // page we render, so it carries a token as usual.
+        '/unsubscribe/',
     ];
 
     public function __construct(private readonly Csrf $csrf)
