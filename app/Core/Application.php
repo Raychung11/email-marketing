@@ -186,13 +186,14 @@ final class Application
 
                     return new RedisRateLimitStore($redis);
                 } catch (Throwable) {
-                    // Fall through: a missing Redis must not take the app down,
-                    // but the in-process limiter is per-worker only, so this is
-                    // logged loudly by the health check.
+                    // Fall through: a missing Redis must not take the app down.
                 }
             }
 
-            return new ArrayRateLimitStore($c->make(Clock::class));
+            // No Redis (shared hosting): keep the counts in MySQL. The
+            // in-process store forgets everything at the end of each request,
+            // which made every throttle in the app a no-op.
+            return new DatabaseRateLimitStore($c->make(Connection::class), $c->make(Clock::class));
         });
 
         $c->singleton(RateLimiter::class, static fn (Container $c): RateLimiter

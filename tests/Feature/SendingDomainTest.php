@@ -45,7 +45,7 @@ final class SendingDomainTest extends TestCase
         $types = array_count_values(array_column($domain['dns_records'], 'type'));
 
         $this->assertSame(3, $types['CNAME'] ?? 0, 'Three DKIM records');
-        $this->assertSame(2, $types['TXT'] ?? 0, 'Plus SPF and DMARC');
+        $this->assertSame(3, $types['TXT'] ?? 0, 'Plus SPF, DMARC and the ownership token');
     }
 
     public function testMessyInputIsReducedToADomain(): void
@@ -347,7 +347,21 @@ final class SendingDomainTest extends TestCase
         return $this->container->make(SendingDomainRepository::class);
     }
 
+    /** The two records that gate sending: DKIM and this account's ownership token. */
     private function publishDkim(int $id): void
+    {
+        $this->publishDkimOnly($id);
+
+        $domain = $this->repository()->findOrFailWithRecords($id);
+
+        foreach ($domain['dns_records'] as $record) {
+            if ($record['type'] === 'TXT' && str_starts_with($record['name'], '_aigrowthhub-verify.')) {
+                $this->dns->setTxt($record['name'], $record['value']);
+            }
+        }
+    }
+
+    private function publishDkimOnly(int $id): void
     {
         $domain = $this->repository()->findOrFailWithRecords($id);
 
@@ -356,6 +370,95 @@ final class SendingDomainTest extends TestCase
                 $this->dns->setCname($record['name'], $record['value']);
             }
         }
+    }
+
+    /**
+     * The attack: business A has verified its domain, so its DKIM records are
+     * published and SES treats the identity as verified for the whole AWS
+     * account. Business B signs up, adds the same domain, and must not be able
+     * to send as it.
+     */
+    public function testAnotherAccountCannotVerifyADomainItDoesNotControl(): void
+    {
+        $owner    = $this->createOrganisation();
+        $squatter = $this->createOrganisation();
+
+        $this->bindTenant($owner['organisation_id']);
+        $ownerId = $this->service()->add('example.com');
+        $this->publishAllRecords($ownerId);
+        $this->assertSame('verified', $this->service()->verify($ownerId)['status']);
+
+        $this->bindTenant($squatter['organisation_id']);
+        $squatterId = $this->service()->add('example.com');
+
+        // Everything the owner published is visible to the squatter's check,
+        // DKIM included. Only the squatter's own token is missing.
+        $result = $this->service()->verify($squatterId);
+
+        $this->assertSame('verified', $result['dkim'], 'the shared DKIM records do resolve');
+        $this->assertSame('failed', $result['status'], 'but ownership is not proven');
+        $this->assertContainsString('ownership line', $this->finding($result['findings'], 'Ownership'));
+        $this->assertFalse($this->repository()->canSendFrom('hello@example.com'));
+    }
+
+    public function testEachAccountGetsItsOwnOwnershipToken(): void
+    {
+        $a = $this->createOrganisation();
+        $b = $this->createOrganisation();
+
+        $this->bindTenant($a['organisation_id']);
+        $tokenA = $this->ownershipValue($this->service()->add('example.com'));
+
+        $this->bindTenant($b['organisation_id']);
+        $tokenB = $this->ownershipValue($this->service()->add('example.com'));
+
+        $this->assertNotSame($tokenA, $tokenB);
+    }
+
+    public function testRefreshingRecordsKeepsTheOwnershipToken(): void
+    {
+        $org = $this->createOrganisation();
+        $this->bindTenant($org['organisation_id']);
+
+        $id     = $this->service()->add('example.com');
+        $before = $this->ownershipValue($id);
+
+        $this->service()->refreshRecords($id);
+
+        $this->assertSame($before, $this->ownershipValue($id));
+    }
+
+    /**
+     * Domains added before ownership tokens existed carry none. They keep
+     * verifying on DKIM alone, so the deploy does not stop anyone already
+     * sending.
+     */
+    public function testADomainAddedBeforeOwnershipTokensStillVerifies(): void
+    {
+        $org = $this->createOrganisation();
+        $this->bindTenant($org['organisation_id']);
+
+        $id      = $this->service()->add('example.com');
+        $records = array_values(array_filter(
+            $this->repository()->findOrFailWithRecords($id)['dns_records'],
+            static fn (array $record): bool => !str_starts_with($record['name'], '_aigrowthhub-verify.')
+        ));
+        $this->repository()->update($id, ['dns_records' => $records]);
+
+        $this->publishAllRecords($id);
+
+        $this->assertSame('verified', $this->service()->verify($id)['status']);
+    }
+
+    private function ownershipValue(int $id): string
+    {
+        foreach ($this->repository()->findOrFailWithRecords($id)['dns_records'] as $record) {
+            if (str_starts_with($record['name'], '_aigrowthhub-verify.')) {
+                return $record['value'];
+            }
+        }
+
+        return '';
     }
 
     private function publishAllRecords(int $id): void

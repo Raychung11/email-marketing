@@ -152,19 +152,63 @@ final class TeamService
     }
 
     /**
-     * Accept an invitation and set a password.
+     * The invitation behind a token, and whether it is for an account that
+     * already exists.
      *
-     * @return array{user_id:int,organisation_id:int}
+     * An existing account is one that has ever been signed in to: anything other
+     * than the placeholder that invite() creates. Accepting for such an account
+     * must never touch its password, because the token proves only that someone
+     * holds the link, and the link can travel further than the inbox it was sent
+     * to.
+     *
+     * @return array{membership:array<string,mixed>,user:array<string,mixed>,existing_account:bool,signed_in_as_invitee:bool}|null
      */
-    public function acceptInvitation(string $token, string $password, string $firstName = '', string $lastName = ''): array
+    public function pendingInvitation(string $token): ?array
     {
+        if ($token === '') {
+            return null;
+        }
+
         $membership = $this->memberships->findByInviteTokenHash(hash('sha256', $token));
 
         if ($membership === null) {
+            return null;
+        }
+
+        $user = $this->users->findById((int) $membership['user_id']);
+
+        if ($user === null) {
+            return null;
+        }
+
+        return [
+            'membership'           => $membership,
+            'user'                 => $user,
+            'existing_account'     => (string) ($user['status'] ?? '') !== 'invited',
+            'signed_in_as_invitee' => $this->auth->id() === (int) $user['id'],
+        ];
+    }
+
+    /**
+     * Accept an invitation.
+     *
+     * For a brand new person (the placeholder account invite() made) this sets
+     * their first password. For somebody who already has an account it only adds
+     * the membership, and only while they are signed in as themselves: their
+     * password is theirs, and an invitation is not a way to reset it.
+     *
+     * @return array{user_id:int,organisation_id:int}
+     */
+    public function acceptInvitation(string $token, ?string $password, string $firstName = '', string $lastName = ''): array
+    {
+        $invitation = $this->pendingInvitation($token);
+
+        if ($invitation === null) {
             throw HttpException::notFound('That invitation link is not valid.');
         }
 
-        $expiresAt = (string) ($membership['invite_expires_at'] ?? '');
+        $membership = $invitation['membership'];
+        $expiresAt  = (string) ($membership['invite_expires_at'] ?? '');
 
         if ($expiresAt !== '' && $expiresAt < $this->clock->nowString()) {
             throw HttpException::forbidden('That invitation has expired. Ask for a new one.');
@@ -172,6 +216,30 @@ final class TeamService
 
         $userId         = (int) $membership['user_id'];
         $organisationId = (int) $membership['organisation_id'];
+
+        if ($invitation['existing_account']) {
+            if (!$invitation['signed_in_as_invitee']) {
+                throw HttpException::forbidden(
+                    'This invitation is for an existing account. Sign in to that account, then open the link again.'
+                );
+            }
+
+            $this->memberships->update((int) $membership['id'], [
+                'status'             => 'active',
+                'invite_accepted_at' => $this->clock->nowString(),
+                'invite_token_hash'  => null,
+            ]);
+
+            $this->audit->log('invitation_accepted', 'user', $userId, null, ['existing_account' => true], $organisationId);
+
+            $this->auth->setActiveOrganisation($organisationId);
+
+            return ['user_id' => $userId, 'organisation_id' => $organisationId];
+        }
+
+        if ($password === null || $password === '') {
+            throw new ValidationException(['password' => ['Choose a password to finish setting up your account.']]);
+        }
 
         $this->connection->transaction(function () use ($membership, $userId, $password, $firstName, $lastName): void {
             $this->users->update($userId, array_filter([

@@ -44,12 +44,15 @@ final class TeamController extends Controller
         // up waiting a week for an email their provider refused in a tenth of a
         // second.
         if (!$this->team->sendInvitation((string) $data['email'], $token)) {
+            // The link is never shown here. It is the invitee's to receive: an
+            // inviter who could read it could accept on their behalf, and for a
+            // new address that means owning an account under an email they do
+            // not control. Fix the sending and use Resend instead.
             return $this->withWarning(
                 '/team',
                 $data['email'] . ' has been added to your team, but the invitation email could not '
                 . 'be sent: ' . ($this->team->lastMailError() ?? 'the email provider refused it.')
-                . ' They can still join using this link, which you will need to pass on yourself: '
-                . url('invitations/' . rawurlencode($token))
+                . ' Once sending works, use Resend to send them a fresh link.'
             );
         }
 
@@ -65,7 +68,7 @@ final class TeamController extends Controller
                 '/team',
                 'A new invitation was created for ' . $result['email'] . ', but the email could not '
                 . 'be sent: ' . ($this->team->lastMailError() ?? 'the email provider refused it.')
-                . ' Pass this link on yourself: ' . url('invitations/' . rawurlencode($result['token']))
+                . ' Once sending works, try Resend again.'
             );
         }
 
@@ -90,11 +93,46 @@ final class TeamController extends Controller
 
     public function showAcceptInvitation(Request $request): Response
     {
-        return $this->render('auth.accept_invitation', ['token' => (string) $request->route('token', '')]);
+        $token      = (string) $request->route('token', '');
+        $invitation = $this->team->pendingInvitation($token);
+
+        if ($invitation === null) {
+            return $this->render('auth.accept_invitation', [
+                'token'      => $token,
+                'invalid'    => true,
+                'existing'   => false,
+                'signedInAs' => false,
+                'email'      => '',
+            ]);
+        }
+
+        // Someone with an account signs in first and comes straight back here.
+        if ($invitation['existing_account'] && !$invitation['signed_in_as_invitee']) {
+            $this->session->put('intended_url', '/invitations/' . rawurlencode($token));
+        }
+
+        return $this->render('auth.accept_invitation', [
+            'token'      => $token,
+            'invalid'    => false,
+            'existing'   => $invitation['existing_account'],
+            'signedInAs' => $invitation['signed_in_as_invitee'],
+            'email'      => (string) $invitation['user']['email'],
+        ]);
     }
 
     public function acceptInvitation(Request $request): Response
     {
+        $token      = (string) $request->input('token', '');
+        $invitation = $this->team->pendingInvitation($token);
+
+        if ($invitation !== null && $invitation['existing_account']) {
+            $this->validate($request, ['token' => 'required|max:255']);
+
+            $this->team->acceptInvitation($token, null);
+
+            return $this->withSuccess('/dashboard', 'You have joined the team.');
+        }
+
         $minLength = (int) $this->config->get('security.password.min_length', 12);
 
         $data = $this->validate($request, [

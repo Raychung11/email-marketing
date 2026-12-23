@@ -33,6 +33,17 @@ final class SendingDomainService
 {
     private const SES_SPF_INCLUDE = 'amazonses.com';
 
+    /**
+     * Ownership proof. SES identities belong to the whole AWS account, not to
+     * one customer, so once a domain's DKIM records are published they read as
+     * "verified" for anybody who adds the same domain. A TXT record carrying a
+     * token issued to this row, and only this row, is the part a second
+     * customer cannot copy.
+     */
+    private const OWNERSHIP_HOST_PREFIX = '_aigrowthhub-verify.';
+    private const OWNERSHIP_VALUE_PREFIX = 'aigrowthhub-verify=';
+    private const OWNERSHIP_PURPOSE = 'Ownership — proves this account controls the domain. Required before you can send.';
+
     public function __construct(
         private readonly SendingDomainRepository $domains,
         private readonly EmailProviderInterface $provider,
@@ -69,8 +80,10 @@ final class SendingDomainService
             ]);
         }
 
-        // Ask the provider to create the identity and tell us its DKIM tokens.
-        $records = $this->provider->dnsRecordsFor($domain);
+        // Ask the provider to create the identity and tell us its DKIM tokens,
+        // and issue this row its own ownership token alongside them.
+        $records   = $this->provider->dnsRecordsFor($domain);
+        $records[] = $this->ownershipRecord($domain, bin2hex(random_bytes(16)));
 
         $id = $this->domains->create($domain, [
             'provider'    => $this->provider->name(),
@@ -104,6 +117,15 @@ final class SendingDomainService
     {
         $domain  = $this->domains->findOrFailWithRecords($id);
         $records = $this->provider->dnsRecordsFor((string) $domain['domain']);
+
+        // The ownership token is ours, not the provider's: carry it across, or
+        // a refresh would silently drop the one record that ties the domain to
+        // this account.
+        $ownership = $this->findOwnershipRecord($domain['dns_records']);
+
+        if ($records !== [] && $ownership !== null) {
+            $records[] = $ownership;
+        }
 
         if ($records !== []) {
             $this->domains->update($id, ['dns_records' => $records]);
@@ -139,16 +161,19 @@ final class SendingDomainService
 
         $findings = [];
 
-        $dkim  = $this->checkDkim($expected, $findings);
-        $spf   = $this->checkSpf($domain, $findings);
-        $dmarc = $this->checkDmarc($domain, $findings);
+        $ownership = $this->checkOwnership($expected, $findings);
+        $dkim      = $this->checkDkim($expected, $findings);
+        $spf       = $this->checkSpf($domain, $findings);
+        $dmarc     = $this->checkDmarc($domain, $findings);
 
         // DKIM alone decides whether the domain may send. The provider is also
         // asked, because it will not accept mail for an identity it considers
         // unverified however good the DNS looks from here.
         $providerStatus = $this->provider->validateIdentity($domain);
 
-        $verified = $dkim === 'verified' && ($providerStatus->verified || !$this->provider->isConfigured());
+        $verified = $dkim === 'verified'
+            && $ownership !== 'failed'
+            && ($providerStatus->verified || !$this->provider->isConfigured());
 
         if (!$providerStatus->verified && $this->provider->isConfigured()) {
             $findings[] = [
@@ -159,7 +184,7 @@ final class SendingDomainService
             ];
         }
 
-        $status = $verified ? 'verified' : ($dkim === 'failed' ? 'failed' : 'pending');
+        $status = $verified ? 'verified' : (($dkim === 'failed' || $ownership === 'failed') ? 'failed' : 'pending');
 
         $this->domains->update($id, [
             'status'          => $status,
@@ -189,6 +214,84 @@ final class SendingDomainService
             'dmarc'    => $dmarc,
             'findings' => $findings,
         ];
+    }
+
+    /**
+     * Ownership: the TXT record issued to this row must be published.
+     *
+     * Domains added before ownership tokens existed have no such record. They
+     * are reported as 'legacy' and not blocked, so a deploy does not stop
+     * customers who are already sending; every domain added from now on needs
+     * its token.
+     *
+     * @param array<int,array{type:string,name:string,value:string,purpose:string}> $expected
+     * @param array<int,array{record:string,status:string,message:string}> $findings
+     */
+    private function checkOwnership(array $expected, array &$findings): string
+    {
+        $record = $this->findOwnershipRecord($expected);
+
+        if ($record === null) {
+            return 'legacy';
+        }
+
+        $published = array_map(
+            static fn (string $value): string => trim($value, " \t\n\r\0\x0B\""),
+            $this->dns->txt($record['name'])
+        );
+
+        if (in_array($record['value'], $published, true)) {
+            $findings[] = [
+                'record'  => 'Ownership',
+                'status'  => 'verified',
+                'message' => 'Your ownership line is in place. This part is done.',
+            ];
+
+            return 'verified';
+        }
+
+        $findings[] = [
+            'record'  => 'Ownership',
+            'status'  => 'failed',
+            'message' => 'We cannot see your ownership line yet. Add the TXT line for ' . $record['name']
+                . ' below. It proves this account controls the domain, and it is required before you can send.',
+        ];
+
+        return 'failed';
+    }
+
+    /** @return array{type:string,name:string,value:string,purpose:string} */
+    private function ownershipRecord(string $domain, string $token): array
+    {
+        return [
+            'type'    => 'TXT',
+            'name'    => self::OWNERSHIP_HOST_PREFIX . $domain,
+            'value'   => self::OWNERSHIP_VALUE_PREFIX . $token,
+            'purpose' => self::OWNERSHIP_PURPOSE,
+        ];
+    }
+
+    /**
+     * @param array<int,array<string,mixed>> $records
+     * @return array{type:string,name:string,value:string,purpose:string}|null
+     */
+    private function findOwnershipRecord(array $records): ?array
+    {
+        foreach ($records as $record) {
+            if (strtoupper((string) ($record['type'] ?? '')) === 'TXT'
+                && str_starts_with((string) ($record['name'] ?? ''), self::OWNERSHIP_HOST_PREFIX)
+                && str_starts_with((string) ($record['value'] ?? ''), self::OWNERSHIP_VALUE_PREFIX)
+            ) {
+                return [
+                    'type'    => 'TXT',
+                    'name'    => (string) $record['name'],
+                    'value'   => (string) $record['value'],
+                    'purpose' => (string) ($record['purpose'] ?? self::OWNERSHIP_PURPOSE),
+                ];
+            }
+        }
+
+        return null;
     }
 
     /**

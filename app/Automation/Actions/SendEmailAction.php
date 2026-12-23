@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Automation\Actions;
 
+use App\Compliance\CampaignValidator;
 use App\Compliance\ComplianceService;
 use App\Core\Clock;
 use App\Core\Config;
@@ -46,6 +47,7 @@ final class SendEmailAction implements Action
         private readonly TenantContext $tenant,
         private readonly Config $config,
         private readonly Clock $clock,
+        private readonly CampaignValidator $validator,
     ) {
     }
 
@@ -82,6 +84,16 @@ final class SendEmailAction implements Action
 
         if ($decision->blocked()) {
             return ActionResult::blocked($decision->reason, $decision->message);
+        }
+
+        // ---- THE SENDER CHECK ---------------------------------------------
+        // The same sender rules and daily limit a campaign must meet. Without
+        // this a journey could send from an unverified domain, past the daily
+        // cap, with no postal address, the moment a contact is imported.
+        $senderProblems = $this->validator->validateAutomatedEmail($organisation);
+
+        if ($senderProblems !== []) {
+            return ActionResult::blocked($senderProblems[0]['code'], $senderProblems[0]['message']);
         }
 
         $uuid = uuid4();
