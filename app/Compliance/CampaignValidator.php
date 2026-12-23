@@ -203,6 +203,82 @@ final class CampaignValidator
     }
 
     /**
+     * The checks a single automated (journey) email must pass before it goes.
+     *
+     * A journey runs unattended and its recipients arrive one at a time, which
+     * is exactly how a second, laxer sending path gets built by accident. So the
+     * sender rules a campaign must meet apply here too: a valid from address on
+     * a verified domain, the country's postal-address rule, the account's state,
+     * and the daily limit, counting this one message.
+     *
+     * @param array<string,mixed> $organisation
+     * @return array<int,array{code:string,message:string}> blocking findings; empty means it may send
+     */
+    public function validateAutomatedEmail(array $organisation): array
+    {
+        $blocking = [];
+        $rules    = $this->rulesFor(strtoupper((string) ($organisation['country'] ?? 'US')));
+
+        $fromEmail = trim((string) ($organisation['default_sender_email'] ?? ''));
+        $fromName  = trim((string) ($organisation['default_sender_name'] ?? $organisation['name'] ?? ''));
+
+        if ($fromEmail === '' || $fromName === '' || !is_valid_email($fromEmail)) {
+            $blocking[] = $this->finding(
+                ReasonCode::NO_SENDER_IDENTITY,
+                'Journeys send from your default sender, and none is set up. Add one in Settings.'
+            );
+        } elseif (!$this->domains->canSendFrom($fromEmail)) {
+            $blocking[] = $this->finding(
+                ReasonCode::SENDER_DOMAIN_UNVERIFIED,
+                'The domain ' . substr($fromEmail, strrpos($fromEmail, '@') + 1)
+                . ' is not verified for sending. Verify it in Settings → Domains.'
+            );
+        }
+
+        if (($rules['require_postal_address'] ?? false)
+            && ($this->renderer->formatAddress($organisation) === ''
+                || trim((string) ($organisation['address_line1'] ?? '')) === '')
+        ) {
+            $blocking[] = $this->finding(ReasonCode::NO_POSTAL_ADDRESS);
+        }
+
+        if ((string) ($organisation['status'] ?? 'active') === 'suspended') {
+            $blocking[] = $this->finding(ReasonCode::ORG_SUSPENDED);
+        }
+
+        if ((int) ($organisation['sending_paused'] ?? 0) === 1) {
+            $blocking[] = $this->finding(
+                ReasonCode::ORG_SENDING_PAUSED,
+                (string) ($organisation['sending_paused_reason'] ?? '') !== ''
+                    ? (string) $organisation['sending_paused_reason']
+                    : ReasonCode::describe(ReasonCode::ORG_SENDING_PAUSED)
+            );
+        }
+
+        $dailyLimit = (int) ($organisation['daily_send_limit'] ?? 0);
+
+        if ($dailyLimit > 0) {
+            $sentToday = (int) $this->connection->scalar(
+                "SELECT COUNT(*) FROM email_messages
+                 WHERE organisation_id = ? AND message_class = 'marketing' AND created_at >= ?",
+                [(int) $organisation['id'], $this->clock->now()->format('Y-m-d 00:00:00')]
+            );
+
+            if ($sentToday + 1 > $dailyLimit) {
+                $blocking[] = $this->finding(
+                    ReasonCode::ORG_DAILY_LIMIT_REACHED,
+                    sprintf(
+                        'Today\'s %s-email limit has been reached, so this journey email was not sent.',
+                        number_format($dailyLimit)
+                    )
+                );
+            }
+        }
+
+        return $blocking;
+    }
+
+    /**
      * A deliberately conservative check for the most common deceptive patterns:
      * faking a reply, faking a transaction, or impersonating a system notice.
      */

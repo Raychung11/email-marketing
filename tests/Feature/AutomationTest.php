@@ -45,6 +45,18 @@ final class AutomationTest extends TestCase
              'hello@perthplumbing.test', $org['organisation_id']]
         );
 
+        // Journeys meet the same sender rules as campaigns, so the account has
+        // a verified domain to send from.
+        $this->connection->table('sending_domains')->insert([
+            'organisation_id' => $org['organisation_id'],
+            'domain'          => 'perthplumbing.test',
+            'status'          => 'verified',
+            'dkim_status'     => 'verified',
+            'provider'        => 'ses',
+            'created_at'      => $this->clock->nowString(),
+            'updated_at'      => $this->clock->nowString(),
+        ]);
+
         $this->actingAs($org['user_id'], $org['organisation_id']);
         $this->context = ['organisation_id' => $org['organisation_id'], 'user_id' => $org['user_id']];
     }
@@ -312,6 +324,66 @@ final class AutomationTest extends TestCase
         ) ?? [];
 
         $this->assertSame('SUPPRESSED_UNSUBSCRIBE', (string) $log['reason_code']);
+    }
+
+    /**
+     * A journey is not a way round the sender rules: no verified domain, no
+     * journey email, however good the contact's consent is.
+     */
+    public function testAJourneyWillNotSendFromAnUnverifiedDomain(): void
+    {
+        $this->connection->execute(
+            "UPDATE sending_domains SET status = 'pending' WHERE organisation_id = ?",
+            [$this->context['organisation_id']]
+        );
+        $this->bindTenant($this->context['organisation_id']);
+
+        $id = $this->emailJourney();
+        $this->service()->activate($id);
+
+        $contactId = $this->createContact(['email' => 'ok@example.com'], [
+            'status' => 'granted', 'consent_type' => 'express',
+        ]);
+
+        $this->enter($id, $contactId);
+        $this->runQueueToCompletion();
+
+        $this->assertCount(0, $this->provider()->sentMessages());
+
+        $log = $this->connection->selectOne(
+            "SELECT * FROM automation_run_logs WHERE outcome = 'blocked'"
+        ) ?? [];
+
+        $this->assertSame('SENDER_DOMAIN_UNVERIFIED', (string) ($log['reason_code'] ?? ''));
+    }
+
+    public function testAJourneyStopsAtTheDailyLimit(): void
+    {
+        $this->connection->execute(
+            'UPDATE organisations SET daily_send_limit = 1 WHERE id = ?',
+            [$this->context['organisation_id']]
+        );
+        $this->bindTenant($this->context['organisation_id']);
+
+        $id = $this->emailJourney();
+        $this->service()->activate($id);
+
+        foreach (['first@example.com', 'second@example.com'] as $email) {
+            $contactId = $this->createContact(['email' => $email], [
+                'status' => 'granted', 'consent_type' => 'express',
+            ]);
+            $this->enter($id, $contactId);
+        }
+
+        $this->runQueueToCompletion();
+
+        $this->assertCount(1, $this->provider()->sentMessages(), 'only one email fits under a limit of one');
+
+        $log = $this->connection->selectOne(
+            "SELECT * FROM automation_run_logs WHERE outcome = 'blocked'"
+        ) ?? [];
+
+        $this->assertSame('ORG_DAILY_LIMIT_REACHED', (string) ($log['reason_code'] ?? ''));
     }
 
     public function testAJourneyWillNotEmailSomebodyWhoNeverAgreed(): void
