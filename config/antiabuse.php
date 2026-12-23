@@ -32,6 +32,15 @@ return [
 
     'default_trust_level' => 'new',
 
+    /*
+     * Self-service signups start with sending paused until the operator
+     * releases them (`php cron/console.php org:held`, then `org:release <id>`).
+     * Accounts made with `org:create` are not held: the operator made them.
+     */
+    'hold_new_signups'   => (bool) env('HOLD_NEW_SIGNUPS', true),
+    'held_signup_reason' => 'New accounts are reviewed before they can send email. You can set everything up now, '
+        . 'and we will let you know as soon as yours is ready to send.',
+
     // Promotion to 'verified' requires all of these.
     'verification_requirements' => [
         'domain_verified'      => true,

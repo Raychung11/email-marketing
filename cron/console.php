@@ -327,6 +327,63 @@ switch ($command) {
         $out('  php cron/console.php user:password <email>');
         break;
 
+    case 'org:held':
+        // Self-service signups wait here until somebody has looked at them.
+        $rows = $container->make(Connection::class)->select(
+            'SELECT o.id, o.name, o.country, o.created_at,
+                    (SELECT u.email FROM organisation_users ou JOIN users u ON u.id = ou.user_id
+                     WHERE ou.organisation_id = o.id ORDER BY ou.id LIMIT 1) AS owner_email
+             FROM organisations o
+             WHERE o.sending_paused = 1 AND o.deleted_at IS NULL
+             ORDER BY o.created_at'
+        );
+
+        if ($rows === []) {
+            $out('No accounts are waiting for review.');
+            break;
+        }
+
+        $out(sprintf('%-5s %-30s %-8s %-20s %s', 'ID', 'NAME', 'COUNTRY', 'SIGNED UP (UTC)', 'OWNER'));
+        $out(str_repeat('-', 100));
+
+        foreach ($rows as $row) {
+            $out(sprintf(
+                '%-5s %-30s %-8s %-20s %s',
+                (string) $row['id'],
+                mb_strimwidth((string) $row['name'], 0, 30, '…'),
+                (string) $row['country'],
+                (string) $row['created_at'],
+                (string) ($row['owner_email'] ?? '')
+            ));
+        }
+
+        $out('');
+        $out('Release one once you are happy with it:');
+        $out('  php cron/console.php org:release <id>');
+        break;
+
+    case 'org:release':
+        $id = (int) ($args[0] ?? 0);
+
+        if ($id <= 0) {
+            $fail('Usage: php cron/console.php org:release <organisation id>   (see org:held)');
+        }
+
+        $organisation = $container->make(App\Repositories\OrganisationRepository::class)->findById($id);
+
+        if ($organisation === null) {
+            $fail('No organisation with id ' . $id . '.');
+        }
+
+        $container->make(App\Repositories\OrganisationRepository::class)->update($id, [
+            'sending_paused'        => 0,
+            'sending_paused_reason' => null,
+        ]);
+
+        $out('Released ' . (string) $organisation['name'] . ' (id ' . $id . '). It can send from now on,');
+        $out('within its daily limit of ' . number_format((int) ($organisation['daily_send_limit'] ?? 0)) . ' emails.');
+        break;
+
     case 'mail:check':
         // Proves the credentials, the region and the signing all work, without
         // sending anything. Every failure here is one you want to find now
@@ -521,6 +578,8 @@ switch ($command) {
             'schema:sql'       => 'Print schema DDL for a driver',
             'route:list'       => 'List registered routes',
             'org:create'       => 'Create an organisation with an owner account',
+            'org:held'         => 'List self-service signups waiting for review before they can send',
+            'org:release'      => 'Let a held organisation start sending: org:release <id>',
             'user:list'        => 'List accounts, when each last signed in, and whether any are locked',
             'user:password'    => 'Set a new password for a user and clear any lockout',
             'down / up'        => 'Toggle maintenance mode',
