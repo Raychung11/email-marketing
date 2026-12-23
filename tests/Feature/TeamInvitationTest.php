@@ -47,10 +47,11 @@ final class TeamInvitationTest extends TestCase
     }
 
     /**
-     * The invitation itself is still valid — only its delivery failed — so the
-     * inviter is given the link rather than left with a dead end.
+     * The inviter is never handed the link, even when the email fails. Whoever
+     * holds the link can accept it, so showing it to the inviter would let them
+     * set the password on an account under somebody else's address.
      */
-    public function testTheInviterIsGivenTheLinkWhenTheEmailCannotBeSent(): void
+    public function testTheInviterIsNeverShownTheLinkWhenTheEmailCannotBeSent(): void
     {
         $org = $this->createOrganisation();
         $this->actingAs($org['user_id'], $org['organisation_id']);
@@ -61,7 +62,95 @@ final class TeamInvitationTest extends TestCase
 
         $this->post('/team/invite', ['email' => 'colleague@example.com', 'role' => 'MARKETER']);
 
-        $this->assertContainsString('/invitations/', $this->get('/team')->body());
+        $page = $this->get('/team')->body();
+
+        $this->assertNotContainsString('/invitations/', $page);
+        $this->assertContainsString('Resend', $page);
+    }
+
+    /**
+     * The takeover this guards against: sign up, invite somebody who already has
+     * an account, and accept the invitation yourself with a password of your
+     * choosing. The victim's password must not change, and the invitation must
+     * not be accepted by anyone but them.
+     */
+    public function testAnInvitationCannotResetAnExistingAccountsPassword(): void
+    {
+        $victim = $this->createOrganisation(['email' => 'victim@example.com', 'password' => 'victim original password']);
+        $this->signOut();
+
+        $attacker = $this->createOrganisation();
+        $this->actingAs($attacker['user_id'], $attacker['organisation_id']);
+
+        $provider = new ScriptedEmailProvider();
+        $this->container->instance(EmailProviderInterface::class, $provider);
+
+        $this->post('/team/invite', ['email' => 'victim@example.com', 'role' => 'MARKETER']);
+
+        $token = $this->tokenIn($provider->sentMessages()[0]->textBody);
+
+        // Still signed in as the attacker.
+        $response = $this->post('/invitations/accept', [
+            'token'                 => $token,
+            'password'              => 'attacker chosen password',
+            'password_confirmation' => 'attacker chosen password',
+        ]);
+
+        $this->assertStatus(403, $response, 'only the invitee, signed in, can accept');
+
+        $this->signOut();
+
+        $guest = $this->post('/invitations/accept', [
+            'token'                 => $token,
+            'password'              => 'attacker chosen password',
+            'password_confirmation' => 'attacker chosen password',
+        ]);
+
+        $this->assertStatus(403, $guest, 'a guest cannot accept for an existing account either');
+
+        $user = $this->container->make(\App\Database\Connection::class)
+            ->table('users')->where('id', '=', $victim['user_id'])->first();
+
+        $this->assertTrue(password_verify('victim original password', (string) $user['password_hash']), 'the password is unchanged');
+        $this->assertFalse(password_verify('attacker chosen password', (string) $user['password_hash']));
+        $this->assertSame('invited', $this->membershipStatus($victim['user_id'], $attacker['organisation_id']));
+    }
+
+    public function testAnExistingAccountJoinsBySigningInAndConfirming(): void
+    {
+        $invitee = $this->createOrganisation(['email' => 'invitee@example.com', 'password' => 'invitee own password']);
+        $this->signOut();
+
+        $team = $this->createOrganisation();
+        $this->actingAs($team['user_id'], $team['organisation_id']);
+
+        $provider = new ScriptedEmailProvider();
+        $this->container->instance(EmailProviderInterface::class, $provider);
+
+        $this->post('/team/invite', ['email' => 'invitee@example.com', 'role' => 'MARKETER']);
+        $token = $this->tokenIn($provider->sentMessages()[0]->textBody);
+        $this->signOut();
+
+        // Signed out, the page asks them to sign in rather than for a password.
+        $page = $this->get('/invitations/' . $token)->body();
+        $this->assertContainsString('Sign in to accept', $page);
+        $this->assertNotContainsString('name="password"', $page);
+
+        $this->actingAs($invitee['user_id'], $invitee['organisation_id']);
+
+        $confirm = $this->get('/invitations/' . $token)->body();
+        $this->assertContainsString('Join the team', $confirm);
+        $this->assertNotContainsString('name="password"', $confirm);
+
+        $response = $this->post('/invitations/accept', ['token' => $token]);
+
+        $this->assertStatus(302, $response);
+        $this->assertSame('active', $this->membershipStatus($invitee['user_id'], $team['organisation_id']));
+
+        $user = $this->container->make(\App\Database\Connection::class)
+            ->table('users')->where('id', '=', $invitee['user_id'])->first();
+
+        $this->assertTrue(password_verify('invitee own password', (string) $user['password_hash']), 'the password is untouched');
     }
 
     public function testAFailedInvitationIsRecordedInTheOutbox(): void
@@ -165,6 +254,15 @@ final class TeamInvitationTest extends TestCase
         return (int) $connection->table('organisation_users')
             ->where('user_id', '=', (int) $user['id'])
             ->first()['id'];
+    }
+
+    private function membershipStatus(int $userId, int $organisationId): string
+    {
+        return (string) $this->container->make(\App\Database\Connection::class)
+            ->table('organisation_users')
+            ->where('user_id', '=', $userId)
+            ->where('organisation_id', '=', $organisationId)
+            ->first()['status'];
     }
 
     private function tokenIn(string $text): string
