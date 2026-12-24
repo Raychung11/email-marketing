@@ -435,6 +435,21 @@ final class ContactService
         }
     }
 
+    /** Put somebody on a list, starting any journey that waits for that. */
+    public function addToList(int $contactId, int $listId): bool
+    {
+        $this->contacts->findOrFail($contactId);
+        $this->lists->findOrFail($listId);
+
+        if (!$this->lists->addContact($listId, $contactId, 'api')) {
+            return false;
+        }
+
+        $this->triggers->fire('list_joined', $contactId, ['list_id' => $listId]);
+
+        return true;
+    }
+
     public function removeTag(int $contactId, int $tagId): void
     {
         $this->contacts->findOrFail($contactId);

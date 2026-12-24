@@ -156,7 +156,8 @@ organisation not paused              within daily sending limit
 Soft/transient bounces do **not** create suppression. Repeated soft bounces
 raise a deliverability alert and may escalate after a configured threshold.
 
-Suppression is never removed by an import, an API write, or contact deletion.
+Suppression is never removed by an import, an API write, or contact deletion. Consent reported
+through the API for somebody already on file is refused when they have opted out (see API.md).
 Removal is a deliberate, audited action limited to `compliance.manage`.
 
 ## 7. Unsubscribe

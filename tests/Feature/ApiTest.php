@@ -248,6 +248,224 @@ final class ApiTest extends TestCase
         $this->assertContainsString('"ok":true', $response->body());
     }
 
+    // ------------------------------------------- consent for people already on file
+
+    public function testConsentReportedForAnExistingContactIsRecorded(): void
+    {
+        $org = $this->createOrganisation(['country' => 'MY']);
+        $key = $this->issueKey($org['organisation_id'], ['contacts:read', 'contacts:write']);
+        $this->createContact(['email' => 'known@example.test', 'country' => 'MY']);
+
+        $response = $this->apiRequest('POST', '/api/v1/contacts', $key, $this->signup('known@example.test'));
+        $payload  = json_decode($response->body(), true);
+
+        $this->assertStatus(200, $response);
+        $this->assertSame('recorded', $payload['meta']['consent']);
+        $this->assertTrue($payload['data']['marketing_consent']);
+
+        $shown = $this->apiRequest('GET', '/api/v1/contacts/' . $payload['data']['uuid'], $key);
+        $shown = json_decode($shown->body(), true)['data'];
+
+        $this->assertTrue($shown['eligibility']['allowed'], 'They agreed, so they can be emailed');
+        $this->assertSame('Email me the free price snapshot.', $shown['consent']['consent_text']);
+
+        // A retry changes nothing and adds no second record.
+        $again = $this->apiRequest('POST', '/api/v1/contacts', $key, $this->signup('known@example.test'));
+        $this->assertSame('already_granted', json_decode($again->body(), true)['meta']['consent']);
+        $this->assertSame(1, $this->consentRows('known@example.test', 'granted'));
+    }
+
+    public function testReportedConsentCannotOverrideAnUnsubscribe(): void
+    {
+        $org = $this->createOrganisation(['country' => 'MY']);
+        $key = $this->issueKey($org['organisation_id'], ['contacts:read', 'contacts:write']);
+        $id  = $this->createContact(['email' => 'left@example.test', 'country' => 'MY'], ['status' => 'granted']);
+
+        $this->container->make(\App\Services\ConsentService::class)->withdraw($id);
+        $this->container->make(SuppressionService::class)->suppressForUnsubscribe('left@example.test');
+
+        $payload = json_decode(
+            $this->apiRequest('POST', '/api/v1/contacts', $key, $this->signup('left@example.test'))->body(),
+            true
+        );
+
+        $this->assertSame('refused_suppressed', $payload['meta']['consent']);
+        $this->assertTrue($payload['data']['suppressed']);
+        $this->assertFalse($payload['data']['marketing_consent']);
+        $this->assertSame(1, $this->consentRows('left@example.test', 'granted'), 'Only the original grant');
+    }
+
+    public function testReportedConsentCannotOverrideARefusal(): void
+    {
+        $org = $this->createOrganisation(['country' => 'MY']);
+        $key = $this->issueKey($org['organisation_id'], ['contacts:write']);
+        $id  = $this->createContact(['email' => 'no@example.test', 'country' => 'MY']);
+        $this->container->make(\App\Services\ConsentService::class)->deny($id);
+
+        $payload = json_decode(
+            $this->apiRequest('POST', '/api/v1/contacts', $key, $this->signup('no@example.test'))->body(),
+            true
+        );
+
+        $this->assertSame('refused_opted_out', $payload['meta']['consent']);
+        $this->assertFalse($payload['data']['marketing_consent']);
+    }
+
+    public function testAReportedWithdrawalIsAlwaysRecorded(): void
+    {
+        $org = $this->createOrganisation(['country' => 'MY']);
+        $key = $this->issueKey($org['organisation_id'], ['contacts:write']);
+        $this->createContact(['email' => 'stop@example.test', 'country' => 'MY'], ['status' => 'granted']);
+
+        $payload = json_decode($this->apiRequest('POST', '/api/v1/contacts', $key, [
+            'email'   => 'stop@example.test',
+            'consent' => ['status' => 'withdrawn'],
+        ])->body(), true);
+
+        $this->assertSame('recorded', $payload['meta']['consent']);
+        $this->assertFalse($payload['data']['marketing_consent']);
+    }
+
+    public function testAnUpsertWithoutConsentLeavesConsentAlone(): void
+    {
+        $org = $this->createOrganisation(['country' => 'MY']);
+        $key = $this->issueKey($org['organisation_id'], ['contacts:write']);
+        $this->createContact(['email' => 'quiet@example.test', 'country' => 'MY'], ['status' => 'granted']);
+
+        $payload = json_decode($this->apiRequest('POST', '/api/v1/contacts', $key, [
+            'email' => 'quiet@example.test', 'company' => 'Example Foods',
+        ])->body(), true);
+
+        $this->assertSame('not_reported', $payload['meta']['consent']);
+        $this->assertTrue($payload['data']['marketing_consent']);
+    }
+
+    public function testTheConsentCarriesTheMomentThePersonAgreed(): void
+    {
+        $org  = $this->createOrganisation(['country' => 'MY']);
+        $key  = $this->issueKey($org['organisation_id'], ['contacts:read', 'contacts:write']);
+        $body = $this->signup('late@example.test');
+
+        // The test clock reads 12:00 UTC on 15 June. This is 10:30 UTC.
+        $body['consent']['consented_at'] = '2026-06-15T18:30:00+08:00';
+        $uuid  = json_decode($this->apiRequest('POST', '/api/v1/contacts', $key, $body)->body(), true)['data']['uuid'];
+        $shown = json_decode($this->apiRequest('GET', '/api/v1/contacts/' . $uuid, $key)->body(), true);
+        $this->assertSame('2026-06-15 10:30:00', $shown['data']['consent']['consented_at']);
+
+        $body['email'] = 'ahead@example.test';
+        $body['consent']['consented_at'] = '2026-06-15T12:03:00Z';
+        $uuid  = json_decode($this->apiRequest('POST', '/api/v1/contacts', $key, $body)->body(), true)['data']['uuid'];
+        $shown = json_decode($this->apiRequest('GET', '/api/v1/contacts/' . $uuid, $key)->body(), true);
+        $this->assertSame('2026-06-15 12:00:00', $shown['data']['consent']['consented_at'], 'Never in the future');
+
+        $body['email'] = 'odd@example.test';
+        $body['consent']['consented_at'] = '15/06/2026';
+        $this->assertStatus(422, $this->apiRequest('POST', '/api/v1/contacts', $key, $body));
+        $this->assertSame(0, $this->consentRows('odd@example.test', 'granted'), 'Refused before anything is saved');
+    }
+
+    // ------------------------------------------------------- lists and opt-outs
+
+    public function testAContactCanBePutOnAListOnce(): void
+    {
+        $org = $this->createOrganisation();
+        $key = $this->issueKey($org['organisation_id'], ['contacts:write', 'lists:write']);
+        $this->bindTenant($org['organisation_id']);
+        $listId = $this->container->make(\App\Repositories\ListRepository::class)->create('Price snapshot');
+
+        $uuid = json_decode(
+            $this->apiRequest('POST', '/api/v1/contacts', $key, ['email' => 'list@example.test'])->body(),
+            true
+        )['data']['uuid'];
+
+        $path = '/api/v1/lists/price-snapshot/contacts';
+        $this->assertStatus(201, $this->apiRequest('POST', $path, $key, ['contact_uuid' => $uuid]));
+        $this->assertStatus(200, $this->apiRequest('POST', $path, $key, ['contact_uuid' => $uuid]), 'A retry is safe');
+
+        $row = $this->connection->selectOne('SELECT contact_count FROM lists WHERE id = ?', [$listId]);
+        $this->assertSame(1, (int) $row['contact_count']);
+
+        $this->assertStatus(404, $this->apiRequest('POST', '/api/v1/lists/nope/contacts', $key, ['contact_uuid' => $uuid]));
+        $this->assertStatus(404, $this->apiRequest('POST', $path, $key, ['contact_uuid' => 'nobody']));
+    }
+
+    public function testListsAndOptOutsStayInsideTheirOwnBusiness(): void
+    {
+        $mine = $this->createOrganisation();
+        $this->bindTenant($mine['organisation_id']);
+        $this->container->make(\App\Repositories\ListRepository::class)->create('Private list');
+        $this->container->make(SuppressionService::class)->suppressForUnsubscribe('mine@example.test');
+
+        $other = $this->createOrganisation();
+        $key   = $this->issueKey($other['organisation_id'], ['contacts:write', 'lists:write', 'suppressions:read']);
+        $uuid  = json_decode(
+            $this->apiRequest('POST', '/api/v1/contacts', $key, ['email' => 'theirs@example.test'])->body(),
+            true
+        )['data']['uuid'];
+
+        $this->assertStatus(404, $this->apiRequest('POST', '/api/v1/lists/private-list/contacts', $key, ['contact_uuid' => $uuid]));
+        $this->assertNotContainsString('mine@example.test', $this->apiRequest('GET', '/api/v1/suppressions', $key)->body());
+    }
+
+    public function testOptOutsCanBeReadSinceAMoment(): void
+    {
+        $org = $this->createOrganisation();
+        $key = $this->issueKey($org['organisation_id'], ['suppressions:read']);
+        $this->bindTenant($org['organisation_id']);
+
+        $suppressions = $this->container->make(SuppressionService::class);
+        $suppressions->suppressForUnsubscribe('first@example.test');
+        $this->connection->execute("UPDATE suppressions SET created_at = '2026-06-01 00:00:00'");
+        $suppressions->suppressForComplaint('second@example.test', 'ses');
+
+        $all = json_decode($this->apiRequest('GET', '/api/v1/suppressions', $key)->body(), true);
+        $this->assertCount(2, $all['data']);
+        $this->assertSame('first@example.test', $all['data'][0]['email'], 'Oldest first');
+        $this->assertFalse($all['meta']['more']);
+        $this->assertFalse(array_key_exists('id', $all['data'][0]));
+
+        // Asking again from the last row seen returns it once more, and nothing older.
+        $since = json_decode($this->apiRequest(
+            'GET',
+            '/api/v1/suppressions',
+            $key,
+            ['since' => $all['data'][1]['created_at']]
+        )->body(), true);
+        $this->assertSame(['second@example.test'], array_column($since['data'], 'email'));
+        $this->assertSame('complaint', $since['data'][0]['reason']);
+    }
+
+    public function testAKeyForContactsCannotReadOptOutsOrTouchLists(): void
+    {
+        $org = $this->createOrganisation();
+        $key = $this->issueKey($org['organisation_id'], ['contacts:write']);
+
+        $this->assertStatus(403, $this->apiRequest('GET', '/api/v1/suppressions', $key));
+        $this->assertStatus(403, $this->apiRequest('POST', '/api/v1/lists/any/contacts', $key, []));
+    }
+
+    /** @return array<string,mixed> */
+    private function signup(string $email): array
+    {
+        return [
+            'email'   => $email,
+            'consent' => [
+                'status'       => 'granted',
+                'consent_type' => 'express',
+                'consent_text' => 'Email me the free price snapshot.',
+            ],
+        ];
+    }
+
+    private function consentRows(string $email, string $status): int
+    {
+        return (int) $this->connection->selectOne(
+            'SELECT COUNT(*) AS n FROM contact_consents cc JOIN contacts c ON c.id = cc.contact_id
+             WHERE c.email = ? AND cc.status = ?',
+            [$email, $status]
+        )['n'];
+    }
+
     /** @param array<int,string> $scopes */
     private function issueKey(int $organisationId, array $scopes): string
     {
