@@ -25,6 +25,12 @@ final class ListRepository extends Repository
         return $this->scoped()->orderBy('name')->get();
     }
 
+    /** @return array<string,mixed>|null */
+    public function findBySlug(string $slug): ?array
+    {
+        return $this->scoped()->where('slug', '=', $slug)->first();
+    }
+
     /** @param array<string,mixed> $attributes */
     public function create(string $name, array $attributes = []): int
     {

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 use App\Controllers\Api\ContactApiController;
 use App\Controllers\Api\EventApiController;
+use App\Controllers\Api\ListApiController;
+use App\Controllers\Api\SuppressionApiController;
 use App\Core\Response;
 use App\Core\Router;
 use App\Middleware\AuthenticateApiKey;
@@ -63,6 +65,18 @@ return static function (Router $router): void {
         // be cleared silently: a withdrawal is appended like any other record.
         $router->post('/contacts/{uuid}/consent', ContactApiController::class . '@recordConsent', [
             AuthenticateApiKey::class . ':contacts:write',
+        ]);
+
+        // Lists are made in the app. An integration may fill one, not invent one:
+        // a mistyped name should fail loudly rather than start a second list.
+        $router->post('/lists/{slug}/contacts', ListApiController::class . '@addContact', [
+            AuthenticateApiKey::class . ':lists:write',
+        ]);
+
+        // Who has opted out, so a connected site stops writing to them too.
+        // Read-only: nothing in the API can add or lift a suppression.
+        $router->get('/suppressions', SuppressionApiController::class . '@index', [
+            AuthenticateApiKey::class . ':suppressions:read',
         ]);
     });
 };

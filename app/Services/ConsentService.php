@@ -154,6 +154,61 @@ final class ConsentService
         return $id;
     }
 
+    /**
+     * Consent reported by an integration for somebody already on file.
+     *
+     * A website saying "they ticked the box" cannot undo an opt-out. The way back
+     * from an unsubscribe is the link in the person's own email or a form of ours,
+     * never another system's word for it, so a grant is refused when the address is
+     * suppressed or the last thing the person said was no. A withdrawal is always
+     * recorded, whoever reports it.
+     *
+     * @param array<string,mixed> $evidence with a 'status' key
+     * @return string recorded | already_granted | refused_opted_out | refused_suppressed | not_reported
+     */
+    public function applyReported(int $contactId, array $evidence, bool $suppressed): string
+    {
+        $status = (string) ($evidence['status'] ?? 'unknown');
+
+        if ($status === 'withdrawn') {
+            $this->withdraw($contactId, $evidence);
+
+            return 'recorded';
+        }
+
+        if ($status === 'denied') {
+            $this->deny($contactId, $evidence);
+
+            return 'recorded';
+        }
+
+        $current = $this->current($contactId, (string) ($evidence['channel'] ?? 'email'));
+        $state   = $current === null ? 'unknown' : (string) $current['status'];
+
+        if ($status !== 'granted') {
+            // "We do not know" never replaces something we do know.
+            return 'not_reported';
+        }
+
+        if ($suppressed) {
+            return 'refused_suppressed';
+        }
+
+        if (in_array($state, ['withdrawn', 'denied'], true)) {
+            return 'refused_opted_out';
+        }
+
+        if ($state === 'granted' && $current !== null && !$this->isExpired($current)
+            && (string) $current['consent_type'] === (string) ($evidence['consent_type'] ?? 'express')
+        ) {
+            return 'already_granted';
+        }
+
+        $this->grant($contactId, $evidence);
+
+        return 'recorded';
+    }
+
     /** @return array<string,mixed>|null */
     public function current(int $contactId, string $channel = 'email'): ?array
     {

@@ -115,6 +115,22 @@ final class SuppressionRepository extends Repository
         return $query->orderBy('created_at', 'desc');
     }
 
+    /**
+     * Active suppressions recorded at or after a moment, oldest first.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function activeSince(string $sinceUtc, int $page, int $perPage): array
+    {
+        return $this->scoped()
+            ->whereNull('removed_at')
+            ->where('created_at', '>=', $sinceUtc)
+            ->orderBy('created_at', 'asc')
+            ->orderBy('id', 'asc')
+            ->forPage($page, $perPage)
+            ->get();
+    }
+
     /** @return array<string,int> */
     public function reasonCounts(): array
     {

@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace App\Controllers\Api;
 
 use App\Compliance\ComplianceService;
+use App\Core\Clock;
 use App\Core\Config;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\ValidationException;
 use App\Repositories\ContactRepository;
 use App\Services\ConsentService;
 use App\Services\ContactService;
+use App\Services\SuppressionService;
 use App\Support\TenantContext;
 
 /**
@@ -29,8 +32,10 @@ final class ContactApiController
         private readonly ContactRepository $repository,
         private readonly ConsentService $consent,
         private readonly ComplianceService $compliance,
+        private readonly SuppressionService $suppressions,
         private readonly TenantContext $tenant,
         private readonly Config $config,
+        private readonly Clock $clock,
     ) {
     }
 
@@ -80,6 +85,11 @@ final class ContactApiController
     /**
      * Create or update by email (upsert), which is what an integration almost
      * always wants.
+     *
+     * A consent payload is honoured either way. For somebody already on file it
+     * is weighed against what they have told us before — see
+     * ConsentService::applyReported() — and `meta.consent` says what became of
+     * it, so an integration can tell "recorded" from "they opted out earlier".
      */
     public function store(Request $request): Response
     {
@@ -116,17 +126,32 @@ final class ContactApiController
 
         $existing = $this->repository->findByEmail($email);
 
-        if ($existing !== null) {
-            $this->contacts->update((int) $existing['id'], $attributes);
-            $contact = $this->repository->find((int) $existing['id']);
+        $evidence = $this->consentEvidenceFrom($request);
 
-            return Response::json(['data' => $this->present($contact ?? $existing)], 200);
+        if ($existing !== null) {
+            $contactId = (int) $existing['id'];
+            $this->contacts->update($contactId, $attributes);
+
+            // Decided from the records themselves, not from the cached columns.
+            $outcome = $evidence === []
+                ? 'not_reported'
+                : $this->consent->applyReported($contactId, $evidence, $this->suppressions->isSuppressed($email));
+
+            $contact = $this->repository->find($contactId);
+
+            return Response::json([
+                'data' => $this->present($contact ?? $existing),
+                'meta' => ['consent' => $outcome],
+            ], 200);
         }
 
-        $contactId = $this->contacts->create($attributes, $this->consentEvidenceFrom($request));
+        $contactId = $this->contacts->create($attributes, $evidence);
         $contact   = $this->repository->find($contactId);
 
-        return Response::json(['data' => $this->present($contact ?? [])], 201);
+        return Response::json([
+            'data' => $this->present($contact ?? []),
+            'meta' => ['consent' => $evidence === [] ? 'not_reported' : 'recorded'],
+        ], 201);
     }
 
     public function update(Request $request): Response
@@ -202,6 +227,7 @@ final class ContactApiController
             'consent_text'     => $request->string('consent_text') ?: null,
             'ip_address'       => $request->string('contact_ip') ?: null,
             'user_agent'       => $request->string('contact_user_agent') ?: null,
+            'consented_at'     => $this->consentedAt($request->string('consented_at')),
         ];
 
         match ($status) {
@@ -236,7 +262,39 @@ final class ContactApiController
             'consent_text'     => isset($consent['consent_text']) ? (string) $consent['consent_text'] : null,
             'ip_address'       => isset($consent['ip_address']) ? (string) $consent['ip_address'] : null,
             'user_agent'       => isset($consent['user_agent']) ? (string) $consent['user_agent'] : null,
+            'consented_at'     => $this->consentedAt((string) ($consent['consented_at'] ?? '')),
         ];
+    }
+
+    /**
+     * When the person agreed, in UTC, or null for "now".
+     *
+     * A website that could not reach us reports the consent later, and the record
+     * has to carry the moment the person agreed rather than the moment the message
+     * got through. A date that cannot be read is refused: a consent stamped with a
+     * guessed time is worse evidence than an error somebody has to fix. One ahead
+     * of our clock becomes "now", because two servers a minute apart is ordinary.
+     */
+    private function consentedAt(string $value): ?string
+    {
+        if (trim($value) === '') {
+            return null;
+        }
+
+        // A full timestamp with its offset. A bare local time would be read as
+        // UTC and land eight hours out for a Malaysian site.
+        if (preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$/', $value) !== 1
+            || strtotime($value) === false
+        ) {
+            throw new ValidationException([
+                'consent.consented_at' => ['consented_at must look like 2026-12-24T10:15:00+08:00.'],
+            ]);
+        }
+
+        $at  = (int) strtotime($value);
+        $now = $this->clock->timestamp();
+
+        return gmdate('Y-m-d H:i:s', min($at, $now));
     }
 
     /**

@@ -384,6 +384,58 @@ switch ($command) {
         $out('within its daily limit of ' . number_format((int) ($organisation['daily_send_limit'] ?? 0)) . ' emails.');
         break;
 
+    case 'api-key:create':
+        // The only way to issue a key today: there is no screen for it.
+        //
+        // The key itself goes to standard output and everything else to standard
+        // error, so it can be piped straight into the other system's private
+        // config file without being shown on a screen or kept in a log.
+        $id     = (int) ($args[0] ?? 0);
+        $name   = trim((string) ($args[1] ?? ''));
+        $scopes = array_values(array_filter(array_map('trim', explode(',', (string) ($args[2] ?? '')))));
+        $ips    = trim((string) ($args[3] ?? '')) ?: null;
+        $note   = static fn (string $line): int|false => fwrite(STDERR, $line . PHP_EOL);
+
+        $keys    = $container->make(App\Services\ApiKeyService::class);
+        $unknown = array_diff($scopes, $keys->availableScopes());
+
+        if ($id <= 0 || $name === '' || $scopes === [] || $unknown !== []) {
+            $fail(($unknown !== [] ? 'Unknown scope: ' . implode(', ', $unknown) . PHP_EOL : '')
+                . 'Usage: php cron/console.php api-key:create <organisation id> "Name" scope,scope [allowed ip,ip]' . PHP_EOL
+                . 'Scopes: ' . implode(', ', $keys->availableScopes()));
+        }
+
+        $organisation = $container->make(App\Repositories\OrganisationRepository::class)->findById($id);
+
+        if ($organisation === null) {
+            $fail('No organisation with id ' . $id . '.');
+        }
+
+        $container->make(App\Support\TenantContext::class)->bind($id, null, $organisation);
+        $issued = $keys->create($name, $scopes, null, $ips);
+
+        $note('Key ' . $issued['id'] . ' created for ' . (string) $organisation['name'] . '. It is shown once and only its hash is kept.');
+        $out($issued['key']);
+        break;
+
+    case 'api-key:revoke':
+        $id           = (int) ($args[0] ?? 0);
+        $keyId        = (int) ($args[1] ?? 0);
+        $organisation = $id > 0 ? $container->make(App\Repositories\OrganisationRepository::class)->findById($id) : null;
+
+        if ($organisation === null || $keyId <= 0) {
+            $fail('Usage: php cron/console.php api-key:revoke <organisation id> <key id>');
+        }
+
+        $container->make(App\Support\TenantContext::class)->bind($id, null, $organisation);
+
+        if (!$container->make(App\Services\ApiKeyService::class)->revoke($keyId)) {
+            $fail('That organisation has no key with id ' . $keyId . '.');
+        }
+
+        $out('Key ' . $keyId . ' no longer works.');
+        break;
+
     case 'mail:check':
         // Proves the credentials, the region and the signing all work, without
         // sending anything. Every failure here is one you want to find now
@@ -580,6 +632,8 @@ switch ($command) {
             'org:create'       => 'Create an organisation with an owner account',
             'org:held'         => 'List self-service signups waiting for review before they can send',
             'org:release'      => 'Let a held organisation start sending: org:release <id>',
+            'api-key:create'   => 'Issue an API key: api-key:create <org id> "Name" scope,scope [ip,ip]',
+            'api-key:revoke'   => 'Stop a key working: api-key:revoke <org id> <key id>',
             'user:list'        => 'List accounts, when each last signed in, and whether any are locked',
             'user:password'    => 'Set a new password for a user and clear any lockout',
             'down / up'        => 'Toggle maintenance mode',
